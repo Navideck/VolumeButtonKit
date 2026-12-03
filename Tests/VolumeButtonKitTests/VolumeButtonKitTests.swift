@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import VolumeButtonKit
 
@@ -57,5 +58,30 @@ import Testing
     #expect(listener.listening() == true)
 
     listener.pausesWhenInactive = true
+    #expect(listener.listening() == false)
+}
+
+@Test @MainActor func resignActiveFlushesPendingRelease() {
+    let listener = VolumeButtonListener()
+    listener.showsVolumeUi = true
+    var releasedButtons: [VolumeButtonDirection] = []
+    listener.volumeButtonReleased = { releasedButtons.append($0) }
+
+    let currentVolume = Float(listener.getVolume())
+    let simulatedVolume: Float = currentVolume < 0.5 ? currentVolume + 0.1 : currentVolume - 0.1
+    let expectedButton: VolumeButtonDirection = simulatedVolume > currentVolume ? .up : .down
+    let notification = Notification(
+        name: Notification.Name("SystemVolumeDidChange"),
+        userInfo: [
+            "Reason": "ExplicitVolumeChange",
+            "Volume": simulatedVolume,
+        ]
+    )
+
+    listener.handleSystemVolumeDidChange(notification)
+    #expect(releasedButtons.isEmpty)
+
+    listener.handleWillResignActive()
+    #expect(releasedButtons == [expectedButton])
     #expect(listener.listening() == false)
 }

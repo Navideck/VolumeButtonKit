@@ -62,17 +62,19 @@ public final class VolumeButtonListener {
     static let releaseInactivityInterval: TimeInterval = 0.75
     private let programmaticChangeIgnoreInterval: TimeInterval = 0.3
     private var releaseWorkItem: DispatchWorkItem?
+    private var pendingRelease: (button: VolumeButtonDirection, currentVolume: Float)?
     private var ignoreVolumeChangesUntil: Date = .distantPast
 
     public init() {
         hiddenVolumeView.subviews.first(where: { $0 is UIButton })?.isHidden = true
         hiddenVolumeView.isUserInteractionEnabled = false
+        isInactive = UIApplication.shared.applicationState != .active
         setupLifecycleObservers()
     }
 
     deinit {
         removeLifecycleObservers()
-        stopListening()
+        stopListening(flushPendingRelease: false)
     }
 
     public func pause() {
@@ -106,11 +108,16 @@ public final class VolumeButtonListener {
         }
     }
 
-    private func stopListening() {
+    private func stopListening(flushPendingRelease: Bool = true) {
         guard isListening else { return }
+        if flushPendingRelease {
+            completePendingRelease()
+        } else {
+            pendingRelease = nil
+            releaseWorkItem?.cancel()
+            releaseWorkItem = nil
+        }
         isListening = false
-        releaseWorkItem?.cancel()
-        releaseWorkItem = nil
 
         if let observer = notificationObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -242,7 +249,7 @@ public final class VolumeButtonListener {
         }
     }
 
-    private func handleSystemVolumeDidChange(_ notification: Notification) {
+    func handleSystemVolumeDidChange(_ notification: Notification) {
         guard shouldProcessVolumeChange(notification) else { return }
         let currentVolume = (notification.userInfo?["Volume"] as? Float)
             ?? (notification.userInfo?["AVSystemController_AudioVolumeNotificationParameter"] as? Float)
@@ -251,19 +258,25 @@ public final class VolumeButtonListener {
 
         recordPress(button: button)
         releaseWorkItem?.cancel()
-        let buttonForRelease = button
+        pendingRelease = (button, currentVolume)
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, self.isListening else { return }
-            self.releaseWorkItem = nil
-            self.volumeButtonReleasedHandler?(buttonForRelease)
-            if !self.showsVolumeUi && self.volumeSlider != nil {
-                self.setSystemVolume(self.previousVolume)
-            } else {
-                self.previousVolume = currentVolume
-            }
+            self?.completePendingRelease()
         }
         releaseWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseInactivityInterval, execute: workItem)
+    }
+
+    private func completePendingRelease() {
+        guard isListening, let pending = pendingRelease else { return }
+        pendingRelease = nil
+        releaseWorkItem?.cancel()
+        releaseWorkItem = nil
+        volumeButtonReleasedHandler?(pending.button)
+        if !showsVolumeUi && volumeSlider != nil {
+            setSystemVolume(previousVolume)
+        } else {
+            previousVolume = pending.currentVolume
+        }
     }
 
     private func shouldProcessVolumeChange(_ notification: Notification) -> Bool {
