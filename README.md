@@ -58,4 +58,5 @@ try listener.resume()   // restarts listening if a callback is set
 
 - Internally this package activates an audio session and listens for system volume change notifications.
 - The default for `showsVolumeUi` is `false`.
+- The default for `pausesWhenInactive` is `true`, which temporarily disables listening while the app is inactive (e.g. Control Center, Notification Center, or background) and restores it when the app becomes active again.
 - While listening, button presses restore the baseline volume captured at listener start (or after explicit `setVolume` calls while active).
