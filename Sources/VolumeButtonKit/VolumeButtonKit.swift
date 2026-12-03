@@ -41,28 +41,40 @@ public final class VolumeButtonListener {
         }
     }
 
+    public var pausesWhenInactive = true {
+        didSet {
+            updateListeningStateForActiveState()
+        }
+    }
+
     private let hiddenVolumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
     private var volumeButtonPressedHandler: ((VolumeButtonDirection) -> Void)?
     private var volumeButtonReleasedHandler: ((VolumeButtonDirection) -> Void)?
     private var previousVolume: Float = 0
     private var isListening = false
     private var isPaused = false
+    private var isInactive = false
     private var notificationObserver: NSObjectProtocol?
+    private var willResignActiveObserver: NSObjectProtocol?
     private var didBecomeActiveObserver: NSObjectProtocol?
     private let debounceInterval: TimeInterval = 0.05
     private var lastPressTime: Date = .distantPast
     static let releaseInactivityInterval: TimeInterval = 0.75
     private let programmaticChangeIgnoreInterval: TimeInterval = 0.3
     private var releaseWorkItem: DispatchWorkItem?
+    private var pendingRelease: (button: VolumeButtonDirection, currentVolume: Float)?
     private var ignoreVolumeChangesUntil: Date = .distantPast
 
     public init() {
         hiddenVolumeView.subviews.first(where: { $0 is UIButton })?.isHidden = true
         hiddenVolumeView.isUserInteractionEnabled = false
+        isInactive = UIApplication.shared.applicationState != .active
+        setupLifecycleObservers()
     }
 
     deinit {
-        stopListening()
+        removeLifecycleObservers()
+        stopListening(flushPendingRelease: false)
     }
 
     public func pause() {
@@ -73,7 +85,7 @@ public final class VolumeButtonListener {
     public func resume() throws {
         guard isPaused else { return }
         isPaused = false
-        guard hasActiveCallbacks else { return }
+        guard hasActiveCallbacks, !shouldPauseForInactiveState else { return }
         try startListening()
     }
 
@@ -94,27 +106,18 @@ public final class VolumeButtonListener {
         ) { [weak self] notification in
             self?.handleSystemVolumeDidChange(notification)
         }
-        didBecomeActiveObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, self.isListening else { return }
-            self.activateAudioSession()
-            self.previousVolume = AVAudioSession.sharedInstance().outputVolume
-        }
     }
 
-    private func stopListening() {
+    private func stopListening(flushPendingRelease: Bool = true) {
         guard isListening else { return }
-        isListening = false
-        releaseWorkItem?.cancel()
-        releaseWorkItem = nil
-
-        if let observer = didBecomeActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
+        if flushPendingRelease {
+            completePendingRelease()
+        } else {
+            pendingRelease = nil
+            releaseWorkItem?.cancel()
+            releaseWorkItem = nil
         }
-        didBecomeActiveObserver = nil
+        isListening = false
 
         if let observer = notificationObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -143,14 +146,70 @@ public final class VolumeButtonListener {
         volumeButtonPressedHandler != nil || volumeButtonReleasedHandler != nil
     }
 
+    private var shouldPauseForInactiveState: Bool {
+        pausesWhenInactive && isInactive
+    }
+
+    private func setupLifecycleObservers() {
+        willResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleWillResignActive()
+        }
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDidBecomeActive()
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        if let observer = willResignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        willResignActiveObserver = nil
+
+        if let observer = didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        didBecomeActiveObserver = nil
+    }
+
+    func handleWillResignActive() {
+        isInactive = true
+        updateListeningStateForActiveState()
+    }
+
+    func handleDidBecomeActive() {
+        isInactive = false
+        if isListening {
+            activateAudioSession()
+            previousVolume = AVAudioSession.sharedInstance().outputVolume
+            return
+        }
+        updateListeningStateForActiveState()
+    }
+
+    private func updateListeningStateForActiveState() {
+        if shouldPauseForInactiveState {
+            stopListening()
+            return
+        }
+        guard hasActiveCallbacks, !isPaused, !isListening else { return }
+        do {
+            try startListening()
+        } catch {
+            print("VolumeButtonKit: Failed to start listening: \(error)")
+        }
+    }
+
     private func updateListeningStateForCallbacks() {
         if hasActiveCallbacks {
-            guard !isPaused else { return }
-            do {
-                try startListening()
-            } catch {
-                print("VolumeButtonKit: Failed to start listening: \(error)")
-            }
+            updateListeningStateForActiveState()
             return
         }
         stopListening()
@@ -190,7 +249,7 @@ public final class VolumeButtonListener {
         }
     }
 
-    private func handleSystemVolumeDidChange(_ notification: Notification) {
+    func handleSystemVolumeDidChange(_ notification: Notification) {
         guard shouldProcessVolumeChange(notification) else { return }
         let currentVolume = (notification.userInfo?["Volume"] as? Float)
             ?? (notification.userInfo?["AVSystemController_AudioVolumeNotificationParameter"] as? Float)
@@ -199,19 +258,25 @@ public final class VolumeButtonListener {
 
         recordPress(button: button)
         releaseWorkItem?.cancel()
-        let buttonForRelease = button
+        pendingRelease = (button, currentVolume)
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, self.isListening else { return }
-            self.releaseWorkItem = nil
-            self.volumeButtonReleasedHandler?(buttonForRelease)
-            if !self.showsVolumeUi && self.volumeSlider != nil {
-                self.setSystemVolume(self.previousVolume)
-            } else {
-                self.previousVolume = currentVolume
-            }
+            self?.completePendingRelease()
         }
         releaseWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.releaseInactivityInterval, execute: workItem)
+    }
+
+    private func completePendingRelease() {
+        guard isListening, let pending = pendingRelease else { return }
+        pendingRelease = nil
+        releaseWorkItem?.cancel()
+        releaseWorkItem = nil
+        volumeButtonReleasedHandler?(pending.button)
+        if !showsVolumeUi && volumeSlider != nil {
+            setSystemVolume(previousVolume)
+        } else {
+            previousVolume = pending.currentVolume
+        }
     }
 
     private func shouldProcessVolumeChange(_ notification: Notification) -> Bool {
